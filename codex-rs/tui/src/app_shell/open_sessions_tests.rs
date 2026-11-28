@@ -161,3 +161,99 @@ async fn background_questions_keep_their_owner_and_deadline() {
     assert!(shell.focus_open_session(&backend, second));
     assert!(shell.next_input_deadline().is_some());
 }
+
+#[tokio::test]
+async fn late_start_reply_preserves_a_background_completion_and_draft() {
+    let config = test_config().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut backend = RecordingBackend {
+        turn_start_gate: Some(Arc::clone(&gate)),
+        ..RecordingBackend::default()
+    };
+    let mut shell = ShellState::snapshot_fixture();
+    shell.composer.set_text("first request");
+    let first = shell.thread_id;
+    press_plain_key(&mut shell, &config, &mut backend, KeyCode::Enter).await;
+    shell.composer.set_text("follow-up draft");
+    let second = ThreadId::default();
+    shell
+        .complete_session_switch(started_thread("second", second, None), &backend)
+        .await;
+    assert!(shell.background_sessions[&first].session_working());
+
+    shell
+        .handle_app_server_event(
+            &mut backend,
+            turn_completed_event(first, "turn-submit", TurnStatus::Completed),
+        )
+        .await
+        .unwrap();
+    gate.add_permits(1);
+    let parked = shell.background_sessions.get_mut(&first).unwrap();
+    complete_backend_actions(parked, &backend).await;
+    assert!(!parked.session_working());
+    assert!(parked.unread_completion);
+    assert!(shell.focus_open_session(&backend, first));
+    assert_eq!(shell.composer.text(), "follow-up draft");
+    assert_eq!(shell.active_turn_id, None);
+    assert!(!shell.unread_completion);
+}
+
+#[tokio::test]
+async fn closing_an_idle_session_releases_only_its_subscription_and_protects_drafts() {
+    let backend = RecordingBackend::default();
+    let mut shell = ShellState::snapshot_fixture();
+    let first = shell.thread_id;
+    let second = ThreadId::default();
+    shell
+        .complete_session_switch(started_thread("second", second, None), &backend)
+        .await;
+    shell.session_list.move_selection_up();
+    while shell.session_list.selected_thread_id() != Some(first) {
+        assert!(shell.session_list.move_selection_down());
+    }
+    backend.clear_calls();
+    shell.close_selected_background_session(&backend).await;
+    assert!(shell.background_sessions.contains_key(&first));
+    assert!(backend.calls().is_empty());
+    assert!(shell.focus_open_session(&backend, first));
+    shell.composer.clear();
+    assert!(shell.focus_open_session(&backend, second));
+    shell.close_selected_background_session(&backend).await;
+    assert!(shell.background_sessions.is_empty());
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedBackendCall::Unsubscribe(first)]
+    );
+}
+
+#[tokio::test]
+async fn revisiting_three_scrolled_sessions_rebuilds_identical_cold_layouts() {
+    let backend = RecordingBackend::default();
+    let mut shell = ShellState::snapshot_fixture();
+    let ids = [shell.thread_id, ThreadId::default(), ThreadId::default()];
+    let area = Rect::new(0, 0, 96, 24);
+    shell.dashboard_visible = false;
+    for (index, id) in ids.into_iter().enumerate() {
+        if id != shell.thread_id {
+            shell
+                .complete_session_switch(started_thread("another session", id, None), &backend)
+                .await;
+        }
+        for n in 0..40 {
+            shell.push_assistant(format!("Session {index}, response {n}"));
+        }
+        render_shell_buffer(&shell, area);
+        shell.scroll_transcript_up(10 + index);
+    }
+    let references = ids.map(|id| {
+        assert!(shell.focus_open_session(&backend, id));
+        render_shell_buffer(&shell, area)
+    });
+    for _ in 0..3 {
+        for (index, id) in ids.into_iter().enumerate() {
+            assert!(shell.focus_open_session(&backend, id));
+            assert_eq!(render_shell_buffer(&shell, area), references[index]);
+        }
+    }
+}
