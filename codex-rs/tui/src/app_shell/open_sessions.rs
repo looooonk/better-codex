@@ -289,9 +289,9 @@ impl ShellState {
                 0
             };
             let glyph = super::start_logo::spinner_frame(frame);
-            Some(format!("{glyph} ").fg(super::design::palette::cyan()))
+            Some(format!(" {glyph}").fg(super::design::palette::cyan()))
         } else if session.unread_completion {
-            Some("● ".red())
+            Some(" ●".red())
         } else {
             None
         }

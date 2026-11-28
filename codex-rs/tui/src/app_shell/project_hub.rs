@@ -9,9 +9,10 @@ use ratatui::style::Style;
 use ratatui::style::Styled;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
-use unicode_width::UnicodeWidthStr;
+use ratatui::text::Span;
 
 use super::dashboard::MORE_BUTTON;
+use super::dashboard::dashboard_action_row;
 use super::dashboard::dashboard_value;
 use super::design::palette;
 use crate::terminal_palette::best_color;
@@ -154,21 +155,31 @@ impl ProjectHub {
     }
 
     pub fn rows(&self, width: usize) -> Vec<HubRow> {
+        self.rows_with_session_markers(width, |_| None)
+    }
+
+    pub fn rows_with_session_markers(
+        &self,
+        width: usize,
+        session_marker: impl Fn(ThreadId) -> Option<Span<'static>>,
+    ) -> Vec<HubRow> {
         let mut rows = Vec::new();
         let mut add =
             |title: String, style: Style, action: Option<Action>, more: Option<Action>| {
-                let right = if more.is_some() { MORE_BUTTON } else { "" };
-                let title = dashboard_value(&title, width.saturating_sub(right.width()), 0);
-                let space = if more.is_some() {
-                    width.saturating_sub(title.width() + right.width())
+                let mut line = if more.is_some() {
+                    let activity = match &action {
+                        Some(Action::Open(_, id)) => session_marker(*id),
+                        _ => None,
+                    };
+                    dashboard_action_row(
+                        Line::from(title.set_style(style)),
+                        width,
+                        activity,
+                        MORE_BUTTON,
+                    )
                 } else {
-                    0
+                    Line::from(dashboard_value(&title, width, 0).set_style(style))
                 };
-                let mut line = Line::from(vec![
-                    title.set_style(style),
-                    " ".repeat(space).into(),
-                    right.fg(palette::muted()),
-                ]);
                 if self.selected == Some(rows.len()) && action.is_some() {
                     line = line.bg(palette::surface()).bold();
                 }

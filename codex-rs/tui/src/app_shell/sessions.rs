@@ -1,4 +1,5 @@
 use super::dashboard::MORE_BUTTON;
+use super::dashboard::dashboard_action_row;
 use super::dashboard::dashboard_value;
 use super::design::palette;
 use super::design::selection_style;
@@ -806,21 +807,17 @@ fn row_line(
 ) -> Line<'static> {
     let marker = if selected { "› " } else { "  " };
     let suffix = if movable { MORE_BUTTON } else { "" };
-    let activity = activity.unwrap_or_default();
-    let marker_width = marker.width() + activity.width();
-    let title = dashboard_value(&row.title, width, marker_width + suffix.width());
-    let pad = width.saturating_sub(marker_width + title.width() + suffix.width());
-    let line = Line::from(vec![
-        marker.fg(palette::focus()),
+    let title = if unavailable {
+        row.title.clone().fg(palette::warning())
+    } else {
+        row.title.clone().into()
+    };
+    let line = dashboard_action_row(
+        Line::from(vec![marker.fg(palette::focus()), title]),
+        width,
         activity,
-        if unavailable {
-            title.fg(palette::warning())
-        } else {
-            title.into()
-        },
-        " ".repeat(pad).into(),
-        suffix.fg(palette::muted()),
-    ]);
+        suffix,
+    );
     if selected {
         line.set_style(selection_style())
     } else {

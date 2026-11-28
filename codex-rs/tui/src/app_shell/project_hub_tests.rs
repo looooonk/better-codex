@@ -64,6 +64,50 @@ fn active_chat_has_hover_background_in_both_lists_without_focus() {
 }
 
 #[test]
+fn truncated_chat_names_leave_the_activity_marker_outside_the_menu_in_both_lists() {
+    let (mut shell, id) = project_shell();
+    let name = "東京".repeat(32);
+    shell.projects.groups[0].chats[0].title = name.clone();
+    shell.session_list.rename_thread(id, name);
+    shell.projects.expanded.insert("research".into());
+    shell.animations = false;
+
+    let mut chat = ShellState::snapshot_fixture();
+    chat.thread_id = id;
+    chat.record_active_turn_started("running".into());
+    shell.background_sessions.insert(id, Box::new(chat));
+    for glyph in ["⠋", "●"] {
+        let area = Rect::new(0, 0, 116, 36);
+        let buf = render_shell_buffer(&shell, area);
+        let mut panels = Vec::new();
+        for y in 0..area.height {
+            let Some(x) = row_needle_x(&buf, area, y, glyph) else {
+                continue;
+            };
+            assert_eq!(buf[(x + 2, y)].symbol(), "…");
+            let view = ShellView { shell: &shell };
+            for panel in ["Projects", "Sessions"] {
+                if let Some(hit) =
+                    view.dashboard_panel_position_at(area, Position::new(x, y), panel)
+                {
+                    assert!(!hit.on_more_button());
+                    assert!(
+                        view.dashboard_panel_position_at(area, Position::new(x + 2, y), panel)
+                            .unwrap()
+                            .on_more_button()
+                    );
+                    panels.push(panel);
+                }
+            }
+        }
+        assert_eq!(panels, vec!["Projects", "Sessions"]);
+        let chat = shell.background_sessions.get_mut(&id).unwrap();
+        chat.clear_active_turn();
+        chat.unread_completion = true;
+    }
+}
+
+#[test]
 fn empty_active_chat_survives_catalog_refresh_until_its_first_message() {
     for project in [None, Some("research".to_owned())] {
         let (mut shell, _) = project_shell();

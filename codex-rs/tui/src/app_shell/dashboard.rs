@@ -14,6 +14,7 @@ use super::navigation::DashboardTabs;
 use super::thread_usage::thread_usage_line;
 use crate::goal_display::format_goal_elapsed_seconds;
 use crate::goal_display::goal_status_label;
+use crate::line_truncation::line_width;
 use crate::line_truncation::truncate_line_with_ellipsis_if_overflow;
 use ratatui::style::Styled;
 use ratatui::style::Stylize;
@@ -22,6 +23,22 @@ use ratatui::text::Span;
 use std::collections::VecDeque;
 
 pub(super) const MORE_BUTTON: &str = " … ";
+
+pub(super) fn dashboard_action_row(
+    title: Line<'static>,
+    width: usize,
+    activity: Option<Span<'static>>,
+    menu: &'static str,
+) -> Line<'static> {
+    let menu = menu.fg(palette::muted());
+    let title_width = width.saturating_sub(menu.width() + activity.as_ref().map_or(0, Span::width));
+    let mut line = truncate_line_with_ellipsis_if_overflow(title, title_width);
+    let padding = title_width.saturating_sub(line_width(&line));
+    line.push_span(" ".repeat(padding));
+    line.spans.extend(activity);
+    line.push_span(menu);
+    line
+}
 
 pub(super) struct DashboardPanel {
     pub(super) title: String,
@@ -166,23 +183,14 @@ fn dashboard_panel(
                 "Projects",
                 shell
                     .projects
-                    .rows(content_width)
+                    .rows_with_session_markers(content_width, |id| shell.session_marker(id))
                     .into_iter()
                     .map(|row| {
-                        let mut line = row.line;
-                        if let Some(super::project_hub::Action::Open(_, id)) = row.action {
-                            if let Some(marker) = shell.session_marker(id)
-                                && let Some(title) = line.spans.first_mut()
-                                && let Some(text) = title.content.strip_prefix("  ")
-                            {
-                                title.content = text.to_owned().into();
-                                line.spans.insert(0, marker);
-                            }
-                            if id == shell.thread_id {
-                                return super::sessions::highlight_active_chat(line);
-                            }
+                        if matches!(row.action, Some(super::project_hub::Action::Open(_, id)) if id == shell.thread_id) {
+                            super::sessions::highlight_active_chat(row.line)
+                        } else {
+                            row.line
                         }
-                        line
                     })
                     .collect(),
             );
