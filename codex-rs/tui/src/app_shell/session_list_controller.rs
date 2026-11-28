@@ -113,6 +113,10 @@ impl ShellState {
                 self.start_session_delete_confirmation(app_server);
                 Ok(true)
             }
+            KeyCode::Char('x') if !self.session_list.show_archived() => {
+                self.close_selected_background_session(app_server).await;
+                Ok(true)
+            }
             KeyCode::Char('n') if !self.session_list.show_archived() => {
                 self.session_list.start_rename();
                 Ok(true)
@@ -329,7 +333,7 @@ impl ShellState {
     where
         S: AppShellBackend,
     {
-        if self.block_session_switch_if_busy() {
+        if self.block_concurrent_switch() {
             return Ok(());
         }
         let Some(thread_id) = self.session_list.selected_thread_id() else {
@@ -397,6 +401,9 @@ impl ShellState {
             self.show_hint("cannot archive the active session");
             return Ok(());
         }
+        if self.busy_background_session(thread_id) {
+            return Ok(());
+        }
         app_server.thread_archive(thread_id).await?;
         self.invalidate_session_list_refresh();
         let title = self
@@ -404,6 +411,7 @@ impl ShellState {
             .remove_selected()
             .map(|row| row.thread_id.to_string())
             .unwrap_or_else(|| thread_id.to_string());
+        self.release_background_session(thread_id, app_server).await;
         self.show_hint(format!("archived session {title}"));
         Ok(())
     }
@@ -475,6 +483,7 @@ impl ShellState {
         } = started;
         self.clear_new_session();
         self.thread_id = session.thread_id;
+        self.last_finished_turn = None;
         self.recent_guardian_denials.clear();
         self.recap = super::recap::RecapState::default();
         self.automatic_recap.reset();

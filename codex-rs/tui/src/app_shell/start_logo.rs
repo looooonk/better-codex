@@ -53,7 +53,7 @@ pub(super) fn render(
         area.width = overlay.x.saturating_sub(area.x);
     }
     if shell.has_pending_backend_action(super::backend_actions::ActionGroup::SessionSwitch) {
-        let message = if shell.status == crate::app_server_session::writer_handoff::WAIT_MESSAGE {
+        let message = if shell.waiting_for_writer {
             crate::app_server_session::writer_handoff::WAIT_MESSAGE
         } else {
             "Loading session..."
@@ -110,12 +110,16 @@ pub(super) fn render(
     }
 }
 
+pub(super) fn spinner_frame(frame: usize) -> char {
+    const DOTS: [char; 8] = ['⠋', '⠙', '⠸', '⢰', '⣠', '⣄', '⡆', '⠇'];
+    DOTS[frame % DOTS.len()]
+}
+
 pub(super) fn render_loading(area: Rect, frame: usize, message: &str, buf: &mut Buffer) {
     use ratatui::text::Line;
     use ratatui::widgets::Paragraph;
     use ratatui::widgets::Widget;
-    const DOTS: [char; 8] = ['⠋', '⠙', '⠸', '⢰', '⣠', '⣄', '⡆', '⠇'];
-    let spinner = DOTS[frame % DOTS.len()];
+    let spinner = spinner_frame(frame);
     let label = format!("{spinner} {message}");
     let lines: Vec<_> = textwrap::wrap(&label, usize::from(area.width.max(1)))
         .into_iter()

@@ -124,6 +124,9 @@ impl ShellView<'_> {
         }
         super::queued_message_popup_view::render(self.shell, layout.transcript, layout.input, buf);
         super::slash_command_popup_view::render(self.shell, layout.transcript, layout.input, buf);
+        if self.shell.browsing_sessions_with_request() {
+            return;
+        }
         if let Some(pending) = &self.shell.pending_approval {
             super::approval_popup::render(
                 pending,
@@ -417,6 +420,19 @@ impl ShellView<'_> {
             &self.shell.composer,
         )?;
         pending.choice_at(hit.line, hit.column)
+    }
+
+    pub(super) fn request_popup_contains(&self, area: Rect, position: Position) -> bool {
+        self.question_popup(area)
+            .is_some_and(|popup| popup.panel.contains(position))
+            || self
+                .shell
+                .pending_approval
+                .as_ref()
+                .is_some_and(|approval| {
+                    super::approval_popup::area(approval, self.transcript_area(area))
+                        .contains(position)
+                })
     }
 
     pub(super) fn question_popup(

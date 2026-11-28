@@ -90,8 +90,7 @@ where
     backend_action_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut consecutive_app_server_events = 0;
     loop {
-        let user_input_auto_resolution_deadline =
-            shell.pending_user_input_auto_resolution_deadline();
+        let user_input_auto_resolution_deadline = shell.next_input_deadline();
         let yield_after_event_burst =
             consecutive_app_server_events >= MAX_CONSECUTIVE_APP_SERVER_EVENTS;
         tokio::select! {
@@ -109,12 +108,15 @@ where
                 user_input_auto_resolution_deadline.unwrap_or_else(tokio::time::Instant::now)
             ), if user_input_auto_resolution_deadline.is_some() => {
                 consecutive_app_server_events = 0;
-                shell.start_expired_user_input_resolution(app_server);
+                shell.resolve_due_inputs(app_server);
             }
             result = &mut editor => return VimInputWaitOutcome::Completed(result),
-            _ = backend_action_poll.tick(), if shell.has_pending_backend_actions() => {
+            _ = backend_action_poll.tick(), if shell.has_action_work() || shell.hidden_sessions().any(ShellState::has_action_work) => {
                 consecutive_app_server_events = 0;
-                shell.poll_backend_actions(app_server).await;
+                for session in shell.hidden_sessions_mut().filter(|s| s.has_action_work()) {
+                    session.poll_session_actions(app_server, super::session_events::Visibility::Background).await;
+                }
+                shell.poll_session_actions(app_server, super::session_events::Visibility::Foreground).await;
             }
             _ = tokio::task::yield_now(), if yield_after_event_burst => {
                 consecutive_app_server_events = 0;

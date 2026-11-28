@@ -65,7 +65,9 @@ impl ShellState {
             self.show_hint("no session selected");
             return;
         };
-        if thread_id == self.thread_id && self.block_session_switch_if_busy() {
+        if (thread_id == self.thread_id && self.block_session_switch_if_busy())
+            || self.busy_background_session(thread_id)
+        {
             return;
         }
         let title = self
@@ -128,7 +130,9 @@ impl ShellState {
             return;
         };
         let thread_id = pending.thread_id;
-        if thread_id == self.thread_id && self.block_session_switch_if_busy() {
+        if (thread_id == self.thread_id && self.block_session_switch_if_busy())
+            || self.busy_background_session(thread_id)
+        {
             return;
         }
         let request = app_server.thread_delete_in_background(thread_id);

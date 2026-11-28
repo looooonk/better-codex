@@ -143,7 +143,12 @@ async fn native_profile_persistence_reads_back_higher_priority_overrides() -> Re
     shell.run_status_surface_command(Surface::Title, "model project")?;
     tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 10), async {
         while shell.has_pending_backend_actions() {
-            shell.poll_backend_actions(&app_server).await;
+            shell
+                .poll_backend_actions(
+                    &app_server,
+                    crate::app_shell::session_events::Visibility::Foreground,
+                )
+                .await;
             tokio::task::yield_now().await;
         }
     })

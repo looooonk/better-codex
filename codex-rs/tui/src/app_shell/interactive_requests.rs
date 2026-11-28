@@ -173,13 +173,14 @@ impl ShellState {
         self.queued_interactive_requests.clear();
     }
 
-    fn has_pending_interactive_request(&self) -> bool {
+    pub(super) fn has_pending_interactive_request(&self) -> bool {
         self.pending_approval.is_some()
             || self.pending_elicitation.is_some()
             || self.pending_user_input.is_some()
     }
 
     fn activate_interactive_request(&mut self, pending: PendingInteractiveRequest) {
+        self.session_list.focused = false;
         let status = pending.requested_status();
         if !matches!(pending, PendingInteractiveRequest::UserInput(_)) {
             self.composer.finish_queued_message_edit();

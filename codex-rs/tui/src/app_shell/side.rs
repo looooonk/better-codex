@@ -1,4 +1,3 @@
-use super::ShellClientConfig;
 use super::ShellState;
 use super::backend::AppShellBackend;
 use super::backend_actions::ActionGroup;
@@ -87,33 +86,12 @@ impl ShellState {
             self.start_subscription_cleanup(app_server, vec![started.session.thread_id]);
             return;
         }
-        let mut child = ShellState::new(
-            started.session,
-            self.model.clone(),
-            self.available_models.clone(),
-            ShellClientConfig {
-                codex_home: self.codex_home.clone(),
-                config_path: self.client_config_path.clone(),
-                app_theme: self.app_theme,
-                tui_theme: self.tui_theme.clone(),
-                shimmer_enabled: self.shimmer_enabled,
-                animations: self.animations,
-                show_tooltips: self.show_tooltips,
-            },
-            self.resume_cwd_runtime.clone(),
-        );
-        child.voice = self.voice.for_new_session();
-        child.permission_modes = self.permission_modes.clone();
-        child
-            .settings
-            .set_custom_permissions(self.settings.custom_permissions.clone());
-        child.service_tier_features = self.service_tier_features.clone();
-        child.keybindings = self.keybindings.clone();
+        let mut child = self.new_conversation(started.session);
         std::mem::swap(&mut child.graphics, &mut self.graphics);
-        child.pets = self.pets.clone();
-        child.status_surfaces = self.status_surfaces.clone();
-        child.automatic_recap.enabled = self.automatic_recap.enabled;
-        child.workspace_command_runner = self.workspace_command_runner.clone();
+        std::mem::swap(
+            &mut child.background_sessions,
+            &mut self.background_sessions,
+        );
         child.composer.clear();
         child.transcript.clear();
         child.show_hint("Side conversation · /side return to go back");
@@ -170,7 +148,12 @@ impl ShellState {
         )]
         let mut parent = self.side_parent.take().expect("side parent exists");
         std::mem::swap(&mut parent.graphics, &mut self.graphics);
+        std::mem::swap(
+            &mut parent.background_sessions,
+            &mut self.background_sessions,
+        );
         *self = *parent;
+        self.unread_completion = false;
         self.status_surfaces = status_surfaces;
         if let Some((prompt, images)) = image_draft {
             self.composer.restore_failed_submission(&prompt);

@@ -286,7 +286,9 @@ impl ShellState {
             return false;
         }
         if self.backend_actions.start(Some(group), future) {
-            self.status = description.to_string();
+            if group != ActionGroup::SessionSwitch {
+                self.status = description.to_string();
+            }
             true
         } else {
             self.show_hint(format!("{description} is already in progress"));
@@ -295,32 +297,29 @@ impl ShellState {
     }
 
     pub(super) fn has_pending_backend_actions(&self) -> bool {
-        self.recap.has_work()
-            || self.backend_actions.is_pending()
-            || self
-                .side_parent
-                .as_ref()
-                .is_some_and(|parent| parent.has_pending_backend_actions())
+        self.recap.has_work() || self.backend_actions.is_pending()
     }
 
     pub(super) fn has_pending_backend_action(&self, group: ActionGroup) -> bool {
         self.backend_actions.contains(group)
     }
 
-    pub(super) async fn poll_backend_actions<S>(&mut self, app_server: &S) -> bool
+    pub(super) async fn poll_backend_actions<S>(
+        &mut self,
+        app_server: &S,
+        visibility: super::session_events::Visibility,
+    ) -> bool
     where
         S: AppShellBackend,
     {
-        let mut changed = if let Some(parent) = self.side_parent.as_mut() {
-            Box::pin(parent.poll_backend_actions(app_server)).await
-        } else {
-            false
-        };
-        changed |= self.poll_recap().await;
+        let mut changed = self.poll_recap().await;
         while let Some(completion) = self.backend_actions.try_next() {
             changed = true;
             match completion {
-                Ok(result) => self.complete_backend_action(app_server, result).await,
+                Ok(result) => {
+                    self.complete_backend_action(app_server, result, visibility)
+                        .await
+                }
                 Err(err) => {
                     self.recover_rewind_after_background_failure();
                     self.report_action_error("background action failed", err);
@@ -330,8 +329,12 @@ impl ShellState {
         changed
     }
 
-    async fn complete_backend_action<S>(&mut self, app_server: &S, action: BackendActionResult)
-    where
+    async fn complete_backend_action<S>(
+        &mut self,
+        app_server: &S,
+        action: BackendActionResult,
+        visibility: super::session_events::Visibility,
+    ) where
         S: AppShellBackend,
     {
         match action {
@@ -386,7 +389,11 @@ impl ShellState {
                 }) = &result
                     && thread_id == self.thread_id
                 {
-                    app_server.replace_available_models(models.clone());
+                    if visibility == super::session_events::Visibility::Foreground {
+                        app_server.replace_available_models(models.clone());
+                    } else {
+                        self.model_catalog_changed = true;
+                    }
                 }
                 self.complete_workspace_request(thread_id, result);
             }
@@ -433,7 +440,9 @@ impl ShellState {
                     self.complete_session_switch(started, app_server).await;
                 }
                 Err(err) if err.is::<crate::app_server_session::writer_handoff::Canceled>() => {
-                    self.status = "ready".into();
+                    if !self.session_working() {
+                        self.status = "ready".into();
+                    }
                     self.show_hint("Chat switch canceled.");
                 }
                 Err(err) => {

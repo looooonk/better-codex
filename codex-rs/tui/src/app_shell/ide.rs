@@ -296,6 +296,7 @@ impl ShellState {
         prompt: String,
         submission: TurnSubmission,
     ) -> bool {
+        self.last_finished_turn = None;
         let request = app_server.turn_start_in_background(params.clone());
         self.start_backend_action(ActionGroup::TurnStart, "thinking", async move {
             BackendActionResult::TurnStart {

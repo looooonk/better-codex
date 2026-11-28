@@ -133,6 +133,7 @@ mod managed_worktree;
 mod mcp_management;
 mod modal_view;
 mod navigation;
+mod open_sessions;
 mod output_rate;
 mod paste;
 mod permission_modes;
@@ -155,6 +156,7 @@ mod selection_controller;
 mod selector;
 mod selector_controller;
 mod session_delete;
+mod session_events;
 mod session_hydration;
 mod session_lifecycle;
 mod session_list_controller;
@@ -433,6 +435,11 @@ struct ShellState {
     pets: pets::PetState,
     status_surfaces: status_surfaces::StatusSurfaces,
     warnings: diagnostic_commands::WarningHistory,
+    background_sessions: HashMap<ThreadId, Box<ShellState>>,
+    warm_session: Option<ThreadId>,
+    model_catalog_changed: bool,
+    unread_completion: bool,
+    waiting_for_writer: bool,
     side_parent: Option<Box<ShellState>>,
     recap: recap::RecapState,
     automatic_recap: automatic_recap::AutomaticRecap,
@@ -513,6 +520,7 @@ struct ShellState {
     recent_guardian_denials:
         std::collections::VecDeque<codex_protocol::approvals::GuardianAssessmentEvent>,
     clipboard_lease: Option<ClipboardLease>,
+    last_finished_turn: Option<String>,
     active_turn_id: Option<String>,
     turn_started_at: Option<std::time::Instant>,
     compaction_item_id: Option<String>,
@@ -608,6 +616,11 @@ impl ShellState {
             pets: pets::PetState::default(),
             status_surfaces: status_surfaces::StatusSurfaces::default(),
             warnings: diagnostic_commands::WarningHistory::default(),
+            background_sessions: HashMap::new(),
+            warm_session: None,
+            model_catalog_changed: false,
+            unread_completion: false,
+            waiting_for_writer: false,
             side_parent: None,
             recap: recap::RecapState::default(),
             automatic_recap: automatic_recap::AutomaticRecap::default(),
@@ -687,6 +700,7 @@ impl ShellState {
             recent_guardian_denials: Default::default(),
             ide: Default::default(),
             clipboard_lease: None,
+            last_finished_turn: None,
             active_turn_id: None,
             turn_started_at: None,
             compaction_item_id: None,
@@ -1264,11 +1278,15 @@ impl ShellState {
                 })
                 .item_id(params.client_user_message_id.clone()),
         );
-        self.status = "thinking".to_string();
-        self.clear_streaming_assistant();
         self.composer.remember_submission(&prompt);
-        self.record_active_turn_started(response.turn.id.clone());
-        self.record_safety_buffering_turn(response.turn.id, params);
+        if self.last_finished_turn.as_deref() != Some(&response.turn.id) {
+            if self.active_turn_id.as_deref() != Some(&response.turn.id) {
+                self.status = "thinking".to_string();
+                self.clear_streaming_assistant();
+                self.record_active_turn_started(response.turn.id.clone());
+            }
+            self.record_safety_buffering_turn(response.turn.id, params);
+        }
         if submission == TurnSubmission::Initial {
             self.start_initial_goal_hydration(app_server);
         }
@@ -2048,6 +2066,11 @@ impl ShellState {
             pets: pets::PetState::default(),
             status_surfaces: status_surfaces::StatusSurfaces::default(),
             warnings: diagnostic_commands::WarningHistory::default(),
+            background_sessions: HashMap::new(),
+            warm_session: None,
+            model_catalog_changed: false,
+            unread_completion: false,
+            waiting_for_writer: false,
             side_parent: None,
             recap: recap::RecapState::default(),
             automatic_recap: automatic_recap::AutomaticRecap::default(),
@@ -2139,6 +2162,7 @@ impl ShellState {
             recent_guardian_denials: Default::default(),
             ide: Default::default(),
             clipboard_lease: None,
+            last_finished_turn: None,
             active_turn_id: None,
             turn_started_at: None,
             compaction_item_id: None,
@@ -2388,6 +2412,11 @@ pub mod bench_support {
             pets: pets::PetState::default(),
             status_surfaces: status_surfaces::StatusSurfaces::default(),
             warnings: diagnostic_commands::WarningHistory::default(),
+            background_sessions: HashMap::new(),
+            warm_session: None,
+            model_catalog_changed: false,
+            unread_completion: false,
+            waiting_for_writer: false,
             side_parent: None,
             recap: recap::RecapState::default(),
             automatic_recap: automatic_recap::AutomaticRecap::default(),
@@ -2479,6 +2508,7 @@ pub mod bench_support {
             recent_guardian_denials: Default::default(),
             ide: Default::default(),
             clipboard_lease: None,
+            last_finished_turn: None,
             active_turn_id: Some("turn-bench-1234567890".to_string()),
             turn_started_at: Some(std::time::Instant::now()),
             compaction_item_id: None,

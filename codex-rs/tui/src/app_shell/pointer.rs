@@ -35,6 +35,54 @@ fn modal_click_key(
 }
 
 impl ShellState {
+    async fn handle_session_row_click<S: AppShellBackend>(
+        &mut self,
+        area: Rect,
+        position: Position,
+        config: &Config,
+        app_server: &mut S,
+    ) -> Result<bool> {
+        let view = ShellView { shell: self };
+        if self.dashboard_route == DashboardRoute::Sessions
+            && let Some(target) = view.dashboard_panel_position_at(area, position, "Projects")
+        {
+            let rows = self.projects.rows(target.width);
+            if let Some(row) = rows.get(target.line) {
+                let action = if target.on_more_button() {
+                    row.more.as_ref().or(row.action.as_ref())
+                } else {
+                    row.action.as_ref()
+                };
+                if let Some(action) = action.cloned() {
+                    self.session_list.focused = true;
+                    self.projects.selected = Some(target.line);
+                    self.activate_project(action, config, app_server).await;
+                }
+            }
+            return Ok(true);
+        }
+        if self.dashboard_route == DashboardRoute::Sessions
+            && let Some(target) = view.dashboard_panel_position_at(area, position, "Sessions")
+        {
+            self.projects.selected = None;
+            match self.session_list.hit_at_line(target.line) {
+                Some(SessionListHit::NewSession) => {
+                    self.start_new_session(config, app_server).await?;
+                }
+                Some(SessionListHit::Thread(thread_id)) => {
+                    if target.on_more_button() && !self.session_list.show_archived() {
+                        self.project_menu(super::project_hub::HubView::Move(thread_id));
+                    } else {
+                        self.resume_session(config, app_server, thread_id).await;
+                    }
+                }
+                None => {}
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) async fn handle_mouse_click<S>(
         &mut self,
         area: Rect,
@@ -150,6 +198,17 @@ impl ShellState {
                 self.handle_session_delete_key(KeyEvent::new(key, KeyModifiers::NONE), app_server)
                     .await?;
             }
+            return Ok(());
+        }
+        if (self.pending_approval.is_some() || self.pending_user_input.is_some())
+            && self.dashboard_visible
+            && self.dashboard_route == DashboardRoute::Sessions
+            && (self.session_list.focused
+                || !(ShellView { shell: self }).request_popup_contains(area, position))
+            && self
+                .handle_session_row_click(area, position, config, app_server)
+                .await?
+        {
             return Ok(());
         }
         if self.pending_approval.is_some() {
@@ -332,41 +391,9 @@ impl ShellState {
             self.open_session_diff_view();
             return Ok(());
         }
-        if self.dashboard_route == DashboardRoute::Sessions
-            && let Some(target) = view.dashboard_panel_position_at(area, position, "Projects")
-        {
-            let rows = self.projects.rows(target.width);
-            if let Some(row) = rows.get(target.line) {
-                let action = if target.on_more_button() {
-                    row.more.as_ref().or(row.action.as_ref())
-                } else {
-                    row.action.as_ref()
-                };
-                if let Some(action) = action.cloned() {
-                    self.session_list.focused = true;
-                    self.projects.selected = Some(target.line);
-                    self.activate_project(action, config, app_server).await;
-                }
-            }
-            return Ok(());
-        }
-        if self.dashboard_route == DashboardRoute::Sessions
-            && let Some(target) = view.dashboard_panel_position_at(area, position, "Sessions")
-        {
-            self.projects.selected = None;
-            match self.session_list.hit_at_line(target.line) {
-                Some(SessionListHit::NewSession) => {
-                    self.start_new_session(config, app_server).await?;
-                }
-                Some(SessionListHit::Thread(thread_id)) => {
-                    if target.on_more_button() && !self.session_list.show_archived() {
-                        self.project_menu(super::project_hub::HubView::Move(thread_id));
-                    } else {
-                        self.resume_session(config, app_server, thread_id).await;
-                    }
-                }
-                None => {}
-            }
+        if self.dashboard_route == DashboardRoute::Sessions {
+            self.handle_session_row_click(area, position, config, app_server)
+                .await?;
             return Ok(());
         }
         if self.dashboard_route == DashboardRoute::Agents

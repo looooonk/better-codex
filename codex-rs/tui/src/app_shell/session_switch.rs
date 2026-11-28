@@ -38,7 +38,7 @@ impl ShellState {
         app_server: &mut S,
         project: Option<&Project>,
     ) -> Result<()> {
-        if self.block_session_switch_if_busy() {
+        if self.block_concurrent_switch() {
             return Ok(());
         }
 
@@ -57,7 +57,6 @@ impl ShellState {
                 Some(codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string());
         }
 
-        self.finish_subscription_cleanup().await;
         let request = app_server.start_new_thread_in_background(
             &session_config,
             self.next_model_provider
@@ -118,16 +117,26 @@ impl ShellState {
     ) where
         S: AppShellBackend,
     {
-        self.finish_subscription_cleanup().await;
-        self.cancel_agent_history().await;
         let provider_changed = self.model_provider_id != started.session.model_provider_id;
-        let previous_thread_ids = self.tracked_thread_ids();
         self.projects.error = None;
         self.projects
             .failed_resumes
             .remove(&started.session.thread_id);
-        self.replace_started_session(started);
-        self.prepare_replaced_session_cleanup(app_server, previous_thread_ids);
+        if started.session.thread_id == self.thread_id {
+            self.finish_subscription_cleanup().await;
+            self.cancel_agent_history().await;
+            let previous = self.tracked_thread_ids();
+            self.replace_started_session(started);
+            self.prepare_replaced_session_cleanup(app_server, previous);
+        } else {
+            let mut next = self.new_conversation(started.session);
+            next.restore_thread_lifecycle(started.thread_status, &started.turns);
+            next.ingest_thread_history(started.turns, started.timeline);
+            next.install_agent_history(started.agent_threads, started.agent_history_task);
+            self.background_sessions.remove(&next.thread_id);
+            self.focus_conversation(Box::new(next));
+            self.clear_new_session();
+        }
         self.start_replaced_session_hydration(app_server);
         self.request_queue_hydration(app_server);
         self.start_session_list_refresh(app_server);
@@ -161,6 +170,9 @@ impl ShellState {
     ) where
         S: AppShellBackend,
     {
+        if self.focus_open_session(app_server, thread_id) {
+            return;
+        }
         let cwd = self.session_list.cwd_for_thread(thread_id).cloned();
         let project = if let Some(id) = self.session_list.project_for_thread(thread_id) {
             if let Some(group) = self.projects.group(id) {
@@ -180,7 +192,7 @@ impl ShellState {
                         project_id: id.to_owned(),
                     },
                 };
-                if self.block_session_switch_if_busy() {
+                if self.block_concurrent_switch() {
                     return;
                 }
                 let config = Box::new(config.clone());
@@ -216,11 +228,7 @@ impl ShellState {
         cwd: Option<PathBuf>,
         project: Option<Project>,
     ) {
-        if self.block_session_switch_if_busy() {
-            return;
-        }
-        if thread_id == self.thread_id && self.session_unavailable_reason.is_none() {
-            self.projects.error = None;
+        if self.focus_open_session(app_server, thread_id) {
             return;
         }
         let session_config = if let Some(project) = &project

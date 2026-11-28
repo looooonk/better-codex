@@ -73,6 +73,8 @@ pub(super) enum SessionListHit {
 #[derive(Debug, Clone, Default)]
 pub(super) struct SessionListState {
     all_rows: Vec<SessionRow>,
+    // Locally open chats can be ephemeral or outside the fetched catalog page.
+    open_rows: Vec<SessionRow>,
     new_chat: Option<SessionRow>,
     rows: Vec<SessionRow>,
     selected: usize,
@@ -99,6 +101,60 @@ pub(super) struct SessionRow {
 }
 
 impl SessionListState {
+    pub(super) fn remember_open(&mut self, shell: &super::ShellState) {
+        let id = shell.thread_id;
+        if self.open_rows.iter().any(|row| row.thread_id == id) {
+            return;
+        }
+        let row = self
+            .rows
+            .iter()
+            .find(|row| row.thread_id == id)
+            .cloned()
+            .unwrap_or_else(|| {
+                SessionRow::new_chat(
+                    id,
+                    shell
+                        .thread_name
+                        .clone()
+                        .or_else(|| {
+                            shell
+                                .transcript
+                                .iter()
+                                .find(|line| line.kind == super::TranscriptKind::User)
+                                .and_then(|line| line.text.lines().next())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| "Untitled chat".into()),
+                    shell.cwd.clone().into(),
+                    None,
+                )
+            });
+        let selected = self.selected_thread_id();
+        self.open_rows.insert(0, row);
+        self.apply_search_filter();
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| Some(row.thread_id) == selected)
+        {
+            self.selected = index;
+        }
+    }
+
+    pub(super) fn forget_open(&mut self, id: ThreadId) {
+        self.open_rows.retain(|row| row.thread_id != id);
+        if self
+            .new_chat
+            .as_ref()
+            .is_some_and(|chat| chat.thread_id == id)
+        {
+            self.new_chat = None;
+        }
+        self.apply_search_filter();
+        self.normalize_selection_and_scroll();
+    }
+
     pub(super) fn first_page_params(&mut self) -> ThreadListParams {
         self.next_cursor = None;
         self.list_params_with_cursor(None)
@@ -288,6 +344,8 @@ impl SessionListState {
             return None;
         }
         let removed = self.rows.remove(self.selected);
+        self.open_rows
+            .retain(|row| row.thread_id != removed.thread_id);
         self.all_rows
             .retain(|row| row.thread_id != removed.thread_id);
         self.apply_search_filter();
@@ -296,12 +354,26 @@ impl SessionListState {
     }
 
     pub(super) fn remove_thread(&mut self, thread_id: ThreadId) {
+        self.open_rows.retain(|row| row.thread_id != thread_id);
         self.all_rows.retain(|row| row.thread_id != thread_id);
         self.apply_search_filter();
         self.normalize_selection_and_scroll();
     }
 
+    pub(super) fn update_open_title(&mut self, thread_id: ThreadId, title: &str) {
+        for row in self
+            .open_rows
+            .iter_mut()
+            .chain(&mut self.new_chat)
+            .chain(&mut self.rows)
+            .filter(|row| row.thread_id == thread_id)
+        {
+            title.clone_into(&mut row.title);
+        }
+    }
+
     pub(super) fn rename_thread(&mut self, thread_id: ThreadId, name: String) {
+        self.update_open_title(thread_id, &name);
         if let Some(row) = self
             .all_rows
             .iter_mut()
@@ -447,6 +519,11 @@ impl SessionListState {
             lines.push(Line::from(vec![
                 "+ New session".fg(palette::text()),
                 "  Ctrl+N".fg(palette::muted()),
+                if self.focused && self.open_rows.len() > 1 {
+                    "  x close".fg(palette::muted())
+                } else {
+                    Default::default()
+                },
             ]));
         }
         if self.search_active || !self.search_query.is_empty() {
@@ -518,8 +595,7 @@ impl SessionListState {
         width: usize,
         visible: usize,
         focused: bool,
-        active: ThreadId,
-        failed_resumes: &HashSet<ThreadId>,
+        shell: &super::ShellState,
     ) -> Vec<Line<'static>> {
         self.visible_rows.set(visible);
         let top = self.normalized_scroll_top(visible);
@@ -537,9 +613,10 @@ impl SessionListState {
                     focused && index == self.selected,
                     !self.show_archived,
                     width,
-                    row.external_writer || failed_resumes.contains(&row.thread_id),
+                    row.external_writer || shell.projects.failed_resumes.contains(&row.thread_id),
+                    shell.session_marker(row.thread_id),
                 );
-                if active == row.thread_id {
+                if shell.thread_id == row.thread_id {
                     highlight_active_chat(line)
                 } else {
                     line
@@ -583,22 +660,33 @@ impl SessionListState {
             self.new_chat = None;
         }
         let query = self.search_query.text().trim();
-        if query.is_empty() {
-            self.rows.clone_from(&self.all_rows);
-        } else {
-            self.rows = self
+        self.rows.clear();
+        let mut pinned = HashSet::new();
+        if !self.show_archived && (!self.open_rows.is_empty() || self.new_chat.is_some()) {
+            let catalog: std::collections::HashMap<_, _> = self
                 .all_rows
                 .iter()
-                .filter(|row| row.matches_search(query))
-                .cloned()
+                .map(|row| (row.thread_id, row))
                 .collect();
+            for local in self.new_chat.iter().chain(&self.open_rows) {
+                if !pinned.insert(local.thread_id) {
+                    continue;
+                }
+                let row = catalog.get(&local.thread_id).copied().unwrap_or(local);
+                if query.is_empty() || row.matches_search(query) {
+                    self.rows.push(row.clone());
+                }
+            }
         }
-        if !self.show_archived
-            && let Some(chat) = &self.new_chat
-            && (query.is_empty() || chat.matches_search(query))
-        {
-            self.rows.insert(0, chat.clone());
-        }
+        self.rows.extend(
+            self.all_rows
+                .iter()
+                .filter(|row| {
+                    !pinned.contains(&row.thread_id)
+                        && (query.is_empty() || row.matches_search(query))
+                })
+                .cloned(),
+        );
     }
 
     fn keep_selection_visible(&self) {
@@ -714,13 +802,17 @@ fn row_line(
     movable: bool,
     width: usize,
     unavailable: bool,
+    activity: Option<ratatui::text::Span<'static>>,
 ) -> Line<'static> {
     let marker = if selected { "› " } else { "  " };
     let suffix = if movable { MORE_BUTTON } else { "" };
-    let title = dashboard_value(&row.title, width, marker.width() + suffix.width());
-    let pad = width.saturating_sub(marker.width() + title.width() + suffix.width());
+    let activity = activity.unwrap_or_default();
+    let marker_width = marker.width() + activity.width();
+    let title = dashboard_value(&row.title, width, marker_width + suffix.width());
+    let pad = width.saturating_sub(marker_width + title.width() + suffix.width());
     let line = Line::from(vec![
         marker.fg(palette::focus()),
+        activity,
         if unavailable {
             title.fg(palette::warning())
         } else {

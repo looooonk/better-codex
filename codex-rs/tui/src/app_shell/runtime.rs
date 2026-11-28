@@ -201,6 +201,9 @@ pub(crate) async fn run(
     shell.restore_thread_lifecycle(thread_status, &turns);
     shell.ingest_thread_history(turns, timeline);
     shell.install_agent_history(agent_threads, agent_history_task);
+    let mut session_list = std::mem::take(&mut shell.session_list);
+    session_list.remember_open(&shell);
+    shell.session_list = session_list;
     for error in tui.take_startup_errors() {
         shell.push_error(error);
     }
@@ -293,14 +296,10 @@ pub(crate) async fn run(
                 tui.frame_requester().schedule_frame();
             }
             let user_input_auto_resolution_deadline =
-                shell.pending_user_input_auto_resolution_deadline();
+                shell.next_input_deadline();
             select! {
                 _ = writer_wait.changed() => {
-                    if writer_wait.borrow().is_some() {
-                        shell.status = writer_handoff::WAIT_MESSAGE.into();
-                    } else if shell.status == writer_handoff::WAIT_MESSAGE {
-                        shell.status = "resuming session".into();
-                    }
+                    shell.waiting_for_writer = writer_wait.borrow().is_some();
                     tui.frame_requester().schedule_frame();
                 }
                 _ = automatic_recap_poll.tick() => {},
@@ -512,17 +511,14 @@ pub(crate) async fn run(
                 event = app_server.next_event() => {
                     match event {
                         Some(event) => {
-                            if let Err(err) = shell
-                                .handle_app_server_event(
-                                    &mut app_server,
-                                    event,
-                                )
-                                .await
-                            {
-                                shell.report_action_error("failed to handle app-server event", err);
+                            match shell.handle_app_server_event(&mut app_server, event).await {
+                                Ok(false) => {}
+                                Ok(true) => tui.frame_requester().schedule_frame_in(APP_SERVER_FRAME_INTERVAL),
+                                Err(err) => {
+                                    shell.report_action_error("failed to handle app-server event", err);
+                                    tui.frame_requester().schedule_frame();
+                                }
                             }
-                            tui.frame_requester()
-                                .schedule_frame_in(APP_SERVER_FRAME_INTERVAL);
                         }
                         None => {
                             shell.push_system("app-server disconnected");
@@ -530,40 +526,35 @@ pub(crate) async fn run(
                         }
                     }
                 }
-                _ = agent_history_poll.tick(), if shell.has_pending_agent_history()
-                    || shell.agent_panel.is_some()
-                    || shell.has_pending_agent_log()
-                    || shell.has_pending_session_hydration()
-                    || shell.has_pending_shell_command() =>
-                {
-                    let mut changed = shell.poll_shell_command().await;
-                    changed |= shell.poll_agent_panel(&app_server).await;
-                    changed |= shell.poll_session_hydration(&app_server).await;
-                    if shell.has_pending_agent_history() {
-                        changed |= shell.poll_agent_history(&app_server).await;
+                _ = agent_history_poll.tick(), if shell.agent_panel.is_some() || shell.has_view_work() || shell.hidden_sessions().any(ShellState::has_view_work) => {
+                    for session in shell.hidden_sessions_mut().filter(|s| s.has_view_work()) {
+                        session.poll_session_views(&app_server).await;
                     }
-                    if shell.has_pending_agent_log() {
-                        changed |= shell.poll_agent_log().await;
+                    let changed = shell.poll_agent_panel(&app_server).await;
+                    if shell.poll_session_views(&app_server).await || changed {
+                        tui.frame_requester().schedule_frame();
                     }
+                }
+                _ = backend_action_poll.tick(), if shell.has_action_work() || shell.hidden_sessions().any(ShellState::has_action_work) || shell.pending_worktree.is_some() || shell.pets.has_work() => {
+                    let mut changed = shell.poll_pets().await;
+                    changed |= shell.poll_managed_worktree(&mut config, &app_server).await;
+                    for session in shell.hidden_sessions_mut().filter(|s| s.has_action_work()) {
+                        let was_working = session.session_working();
+                        session.poll_session_actions(&mut app_server, super::session_events::Visibility::Background).await;
+                        changed |= was_working != session.session_working();
+                    }
+                    changed |= shell.poll_session_actions(&mut app_server, super::session_events::Visibility::Foreground).await;
                     if changed {
                         tui.frame_requester().schedule_frame();
                     }
                 }
-                _ = backend_action_poll.tick(), if shell.has_pending_backend_actions() || shell.voice.has_work() || shell.pending_worktree.is_some() || shell.pets.has_work() => {
-                    let pet_changed = shell.poll_pets().await;
-                    let voice_changed = shell.poll_voice().await;
-                    let worktree_changed = shell.poll_managed_worktree(&mut config, &app_server).await;
-                    if shell.poll_backend_actions(&app_server).await || voice_changed || worktree_changed || pet_changed {
-                        if let Err(err) = shell
-                            .dispatch_pending_prompt_submission(&mut app_server)
-                            .await
-                        {
-                            shell.report_action_error("failed to submit deferred input", err);
-                        }
-                        tui.frame_requester().schedule_frame();
-                    }
-                }
                 _ = rate_limits_refresh.tick() => {
+                    for session in shell.hidden_sessions_mut() {
+                        if session.active_goal.as_ref().is_some_and(|goal|
+                            goal.status == codex_app_server_protocol::ThreadGoalStatus::UsageLimited) {
+                            session.request_rate_limits_refresh();
+                        }
+                    }
                     shell.request_rate_limits_refresh();
                     shell.request_thread_usage_refresh();
                 }
@@ -574,7 +565,7 @@ pub(crate) async fn run(
                     user_input_auto_resolution_deadline
                         .unwrap_or_else(tokio::time::Instant::now)
                 ), if user_input_auto_resolution_deadline.is_some() => {
-                    if shell.start_expired_user_input_resolution(&app_server) {
+                    if shell.resolve_due_inputs(&app_server) {
                         tui.frame_requester().schedule_frame();
                     }
                 }
@@ -600,7 +591,10 @@ pub(crate) async fn run(
                             pending_resize = None;
                         }
                     }
-                    if shell.status_spinner_active() || (tui.is_focused() && shell.start_logo_animates()) {
+                    let animate_session_rows = tui.is_focused() && shell.animations && shell.dashboard_visible
+                        && shell.dashboard_route == super::DashboardRoute::Sessions
+                        && (shell.session_working() || shell.hidden_sessions().any(ShellState::session_working));
+                    if animate_session_rows || shell.status_spinner_active() || (tui.is_focused() && shell.start_logo_animates()) {
                         shell.chrome_animation_frame = shell.chrome_animation_frame.wrapping_add(1);
                         tui.frame_requester().schedule_frame();
                     }
@@ -615,16 +609,27 @@ pub(crate) async fn run(
     .await;
 
     let pet_clear_result = shell.pets.clear();
-    shell.cancel_shell_command();
-    shell.close_agent_views();
-    shell.close_tool_output();
-    shell.close_diff_view();
-    shell.close_account_auth(&mut app_server).await;
-    shell.cancel_agent_history().await;
-    shell.cancel_session_hydration();
-    shell.finish_subscription_cleanup().await;
+    let mut subscriptions = std::collections::HashSet::new();
+    let mut parked = std::mem::take(&mut shell.background_sessions);
+    let mut parent = shell.side_parent.take();
+    for session in parked
+        .values_mut()
+        .map(Box::as_mut)
+        .chain(parent.as_deref_mut())
+        .chain(std::iter::once(&mut shell))
+    {
+        session.cancel_shell_command();
+        session.close_agent_views();
+        session.close_tool_output();
+        session.close_diff_view();
+        session.close_account_auth(&mut app_server).await;
+        session.cancel_agent_history().await;
+        subscriptions.extend(session.tracked_thread_ids());
+        session.cancel_session_hydration();
+        session.finish_subscription_cleanup().await;
+    }
     app_server
-        .unsubscribe_threads(shell.tracked_thread_ids())
+        .unsubscribe_threads(subscriptions.into_iter().collect())
         .await;
     shutdown_app_shell_backend(app_server)
         .await

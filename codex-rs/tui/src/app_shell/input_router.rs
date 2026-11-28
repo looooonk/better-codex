@@ -104,8 +104,18 @@ impl ShellState {
         }
     }
 
+    pub(super) fn browsing_sessions_with_request(&self) -> bool {
+        self.dashboard_visible
+            && self.dashboard_route == DashboardRoute::Sessions
+            && self.session_list.focused
+            && self.has_pending_interactive_request()
+    }
+
     fn keybinding_contexts(&self) -> KeymapContextSet {
         use KeymapContext::*;
+        if self.browsing_sessions_with_request() {
+            return KeymapContextSet::new(List);
+        }
         match self.active_input_route() {
             Some(
                 ActiveInputRoute::DiffView
@@ -427,6 +437,24 @@ impl ShellState {
                 return Ok(false);
             }
         };
+        if self.has_pending_interactive_request() {
+            if dashboard_route_from_key(key) == Some(DashboardRoute::Sessions) {
+                self.dashboard_visible = true;
+                self.set_dashboard_route(DashboardRoute::Sessions);
+                self.session_list.focused = true;
+                self.start_session_list_refresh(app_server);
+                return Ok(false);
+            }
+            if key_hint::ctrl(KeyCode::Char('n')).is_press(key) {
+                self.start_new_session(config, app_server).await?;
+                return Ok(false);
+            }
+            if self.browsing_sessions_with_request() {
+                self.handle_session_list_key(key, config, app_server)
+                    .await?;
+                return Ok(false);
+            }
+        }
         if let Some(pending) = self.pending_user_input.as_mut() {
             pending.snooze_auto_resolution();
         }

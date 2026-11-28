@@ -1,0 +1,28 @@
+---
+source: tui/src/app_shell/open_sessions_tests.rs
+expression: "render_shell(&shell, frame.area)"
+---
+                                                              │
+                                                              │  Sessions   │  Status  │  Agents  │  Settings
+        Working... · — tok/s                                  │━━━━━━━━━━━━━───────────────────────────────────
+                                                              │
+                                                              │ Projects
+                                                              │ No projects
+                                                              │
+                                                              │ Recents
+                                                              │ + New session  Ctrl+N
+                                                              │   ⠋ started                                  …
+                                                              │   ● First session                            …
+                                                              │
+                                                              │
+                                                              │
+                                                              │
+                                                              │
+                                                              │
+                                                              │
+╭────────────────────────────────────────────────────────────╮│
+│> another draft                                             ││
+│                                                            ││
+│                                                            ││
+│ ⓘ Ask for approval ▾   gpt-5-… ▾   Default ▾   ◷ Default ▾ ││
+╰────────────────────────────────────────────────────────────╯│

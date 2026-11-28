@@ -22,51 +22,12 @@ use color_eyre::eyre::WrapErr;
 const UNSUPPORTED_REQUEST_ERROR: i64 = -32000;
 
 impl ShellState {
-    pub(super) async fn handle_app_server_event<S>(
+    pub(super) async fn apply_session_event<S: AppShellBackend>(
         &mut self,
         app_server: &mut S,
         event: AppServerEvent,
-    ) -> Result<()>
-    where
-        S: AppShellBackend,
-    {
-        if let Some(parent) = self.side_parent.as_mut() {
-            match &event {
-                AppServerEvent::ServerNotification(notification) => {
-                    Box::pin(parent.handle_app_server_event(
-                        app_server,
-                        AppServerEvent::ServerNotification(notification.clone()),
-                    ))
-                    .await?;
-                }
-                AppServerEvent::ServerRequest(request)
-                    if request_thread_id(request).is_some_and(|id| {
-                        id == parent.thread_id.to_string() || parent.is_active_agent_thread(&id)
-                    }) =>
-                {
-                    Box::pin(parent.handle_app_server_event(app_server, event)).await?;
-                    self.show_hint("Main conversation needs input. Use /side return to respond.");
-                    return Ok(());
-                }
-                AppServerEvent::Disconnected { message } => {
-                    Box::pin(parent.handle_app_server_event(
-                        app_server,
-                        AppServerEvent::Disconnected {
-                            message: message.clone(),
-                        },
-                    ))
-                    .await?;
-                }
-                AppServerEvent::Lagged { skipped } => {
-                    Box::pin(parent.handle_app_server_event(
-                        app_server,
-                        AppServerEvent::Lagged { skipped: *skipped },
-                    ))
-                    .await?;
-                }
-                AppServerEvent::ServerRequest(_) => {}
-            }
-        }
+        visibility: super::session_events::Visibility,
+    ) -> Result<()> {
         self.drain_agent_history_updates();
         match event {
             AppServerEvent::Lagged { skipped } => {
@@ -89,22 +50,6 @@ impl ShellState {
                     self.report_external_agent_import_finished(notification);
                     return Ok(());
                 }
-                let refresh_session_list = matches!(
-                    &notification,
-                    ServerNotification::ProjectChanged(_)
-                        | ServerNotification::ThreadProjectUpdated(_)
-                        | ServerNotification::ThreadStarted(_)
-                        | ServerNotification::ThreadNameUpdated(_)
-                        | ServerNotification::ThreadReverted(_)
-                        | ServerNotification::ThreadArchived(_)
-                        | ServerNotification::ThreadDeleted(_)
-                        | ServerNotification::ThreadUnarchived(_)
-                        | ServerNotification::ThreadReadStateChanged(_)
-                        | ServerNotification::ThreadSectionChanged(_)
-                );
-                if refresh_session_list {
-                    self.invalidate_session_list_refresh();
-                }
                 let refresh_queue = matches!(
                     &notification,
                     ServerNotification::ThreadQueueChanged(changed)
@@ -119,6 +64,14 @@ impl ShellState {
                     self.handle_current_thread_reverted(app_server).await;
                 }
                 let account_login_completed = matches!(&notification, ServerNotification::AccountLoginCompleted(login) if login.success);
+                if visibility == super::session_events::Visibility::Background
+                    && let ServerNotification::TurnCompleted(done) = &notification
+                    && done.turn.status != TurnStatus::InProgress
+                    && self.agent_activity.is_root_thread(&done.thread_id)
+                    && self.last_finished_turn.as_deref() != Some(&done.turn.id)
+                {
+                    self.unread_completion = true;
+                }
                 self.handle_notification(notification);
                 if account_login_completed {
                     let thread_id = self.thread_id;
@@ -139,9 +92,6 @@ impl ShellState {
                             )
                         },
                     );
-                }
-                if refresh_session_list {
-                    self.start_session_list_refresh(app_server);
                 }
                 if refresh_queue {
                     self.request_queue_hydration(app_server);
@@ -256,6 +206,9 @@ impl ShellState {
                     let completed_active_turn =
                         self.active_turn_id.as_deref() == Some(completed.turn.id.as_str());
                     let turn_ended = !matches!(&completed.turn.status, TurnStatus::InProgress);
+                    if turn_ended {
+                        self.last_finished_turn = Some(completed.turn.id.clone());
+                    }
                     self.finish_streaming_assistant();
                     self.clear_safety_buffering_for_turn_completion(&completed.turn.id);
 
@@ -935,7 +888,7 @@ impl ShellState {
     }
 }
 
-fn request_thread_id(request: &ServerRequest) -> Option<String> {
+pub(super) fn request_thread_id(request: &ServerRequest) -> Option<String> {
     match request {
         ServerRequest::CommandExecutionRequestApproval { params, .. } => {
             Some(params.thread_id.clone())

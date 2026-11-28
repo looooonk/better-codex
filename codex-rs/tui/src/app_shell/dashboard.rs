@@ -169,11 +169,20 @@ fn dashboard_panel(
                     .rows(content_width)
                     .into_iter()
                     .map(|row| {
-                        if matches!(row.action, Some(super::project_hub::Action::Open(_, id)) if id == shell.thread_id) {
-                            super::sessions::highlight_active_chat(row.line)
-                        } else {
-                            row.line
+                        let mut line = row.line;
+                        if let Some(super::project_hub::Action::Open(_, id)) = row.action {
+                            if let Some(marker) = shell.session_marker(id)
+                                && let Some(title) = line.spans.first_mut()
+                                && let Some(text) = title.content.strip_prefix("  ")
+                            {
+                                title.content = text.to_owned().into();
+                                line.spans.insert(0, marker);
+                            }
+                            if id == shell.thread_id {
+                                return super::sessions::highlight_active_chat(line);
+                            }
                         }
+                        line
                     })
                     .collect(),
             );

@@ -119,7 +119,12 @@ async fn updated_settings(
     use codex_app_server_protocol::ServerNotification;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while shell.has_pending_backend_actions() {
-            shell.poll_backend_actions(app_server).await;
+            shell
+                .poll_backend_actions(
+                    app_server,
+                    crate::app_shell::session_events::Visibility::Foreground,
+                )
+                .await;
             tokio::task::yield_now().await;
         }
     })

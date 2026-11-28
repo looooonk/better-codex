@@ -4,6 +4,9 @@ use codex_app_server_protocol::ThreadItemPayload;
 #[path = "app_shell/agent_runtime_tests.rs"]
 mod agent_runtime;
 
+#[path = "app_shell/open_sessions_tests.rs"]
+mod open_sessions_tests;
+
 #[path = "app_shell/project_hub_tests.rs"]
 mod project_hub_tests;
 
@@ -2527,13 +2530,9 @@ fn session_rows_use_display_width_for_wide_characters() {
         ),
     ]);
     let width = 46;
-    let lines = shell.session_list.chat_lines(
-        width,
-        /*visible*/ 10,
-        /*focused*/ true,
-        shell.thread_id,
-        &shell.projects.failed_resumes,
-    );
+    let lines = shell
+        .session_list
+        .chat_lines(width, /*visible*/ 10, /*focused*/ true, &shell);
 
     assert_eq!(
         lines
@@ -11899,16 +11898,6 @@ async fn pending_turn_start_keeps_input_responsive() {
     .await
     .expect("turn submission should not block input")
     .expect("turn submission should be handled");
-    let thread_id = shell.thread_id;
-    shell
-        .handle_key(
-            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            &config,
-            &mut backend.clone(),
-        )
-        .await
-        .expect("session switching should remain safely blocked");
-    assert_eq!(shell.thread_id, thread_id);
     shell
         .handle_key(key_char('n'), &config, &mut backend.clone())
         .await
@@ -13217,7 +13206,12 @@ async fn complete_backend_actions(shell: &mut ShellState, backend: &RecordingBac
     tokio::time::timeout(Duration::from_secs(/*secs*/ 1), async {
         loop {
             tokio::task::yield_now().await;
-            shell.poll_backend_actions(backend).await;
+            shell
+                .poll_backend_actions(
+                    backend,
+                    crate::app_shell::session_events::Visibility::Foreground,
+                )
+                .await;
             if !shell.has_pending_backend_actions() {
                 break;
             }
@@ -13231,7 +13225,12 @@ async fn wait_for_backend_calls(shell: &mut ShellState, backend: &RecordingBacke
     tokio::time::timeout(Duration::from_secs(/*secs*/ 1), async {
         while backend.calls().len() < count {
             tokio::task::yield_now().await;
-            shell.poll_backend_actions(backend).await;
+            shell
+                .poll_backend_actions(
+                    backend,
+                    crate::app_shell::session_events::Visibility::Foreground,
+                )
+                .await;
         }
     })
     .await
@@ -14037,7 +14036,7 @@ async fn ctrl_n_starts_a_clear_session_with_current_settings() {
 }
 
 #[tokio::test]
-async fn new_session_is_blocked_during_an_active_turn() {
+async fn new_session_shortcut_keeps_an_active_turn_running() {
     let config = test_config().await;
     let mut shell = ShellState::snapshot_fixture();
     shell.composer.clear();
@@ -14045,21 +14044,21 @@ async fn new_session_is_blocked_during_an_active_turn() {
     let initial_id = shell.thread_id;
     let mut backend = RecordingBackend::default();
 
-    let should_exit = shell
+    shell
         .handle_key(
             KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
             &config,
             &mut backend,
         )
         .await
-        .expect("blocked new session should be handled");
-
-    assert!(!should_exit);
-    assert_eq!(shell.thread_id, initial_id);
-    assert_eq!(backend.calls(), Vec::new());
+        .expect("new session shortcut should succeed");
+    complete_backend_actions(&mut shell, &backend).await;
+    assert_ne!(shell.thread_id, initial_id);
     assert_eq!(
-        shell.input_hint.as_deref(),
-        Some("finish or interrupt the active turn before switching sessions")
+        shell.background_sessions[&initial_id]
+            .active_turn_id
+            .as_deref(),
+        Some("turn-active")
     );
 }
 
@@ -14381,7 +14380,6 @@ async fn native_session_list_resume_and_fork_switch_shell_thread() {
     let config = test_config().await;
     let resume_id = test_thread_id("01900000-0000-7000-8000-000000000401");
     let fork_id = test_thread_id("01900000-0000-7000-8000-000000000402");
-    let initial_id = test_thread_id(SNAPSHOT_THREAD_ID);
     let mut shell = ShellState::snapshot_fixture();
     shell.composer.clear();
     shell.session_list.focused = true;
@@ -14415,7 +14413,9 @@ async fn native_session_list_resume_and_fork_switch_shell_thread() {
     );
 
     refresh_session_list(&mut shell, &backend).await;
-    shell.session_list.move_selection_down();
+    while shell.session_list.selected_thread_id() != Some(fork_id) {
+        assert!(shell.session_list.move_selection_down());
+    }
     let forked_id = test_thread_id("01900000-0000-7000-8000-000000000202");
     let fork_goal = test_thread_goal(&forked_id, ThreadGoalStatus::Paused, "Fork goal");
     *backend.active_goal.lock().expect("goal should lock") = Some(fork_goal.clone());
@@ -14434,7 +14434,6 @@ async fn native_session_list_resume_and_fork_switch_shell_thread() {
                 cursor: None,
             },
             RecordedBackendCall::Resume(resume_id),
-            RecordedBackendCall::Unsubscribe(initial_id),
             RecordedBackendCall::GoalGet {
                 thread_id: resume_id,
             },
@@ -14454,7 +14453,6 @@ async fn native_session_list_resume_and_fork_switch_shell_thread() {
                 cursor: None,
             },
             RecordedBackendCall::Fork(fork_id),
-            RecordedBackendCall::Unsubscribe(resume_id),
             RecordedBackendCall::GoalGet {
                 thread_id: forked_id,
             },
@@ -14563,11 +14561,7 @@ async fn session_switch_hydration_is_nonblocking_and_preserves_newer_state() {
     assert!(shell.has_pending_backend_actions());
     complete_backend_actions(&mut shell, &backend).await;
     assert!(shell.has_pending_session_hydration());
-    assert!(
-        backend
-            .calls()
-            .contains(&RecordedBackendCall::Unsubscribe(initial_id))
-    );
+    assert!(shell.background_sessions.contains_key(&initial_id));
     shell
         .set_goal_objective(&mut backend, "Newer goal".to_string())
         .await;
@@ -15183,160 +15177,6 @@ async fn session_hydration_times_out_stalled_workspace_lookup() {
     tokio::task::yield_now().await;
     assert!(shell.poll_session_hydration(&backend).await);
     assert!(!shell.has_pending_session_hydration());
-}
-
-#[tokio::test]
-async fn session_switch_waits_for_the_active_turn_to_finish() {
-    let config = test_config().await;
-    let target_id = test_thread_id("01900000-0000-7000-8000-000000000403");
-    let mut shell = ShellState::snapshot_fixture();
-    shell.session_list.focused = true;
-    shell.active_turn_id = Some("active-turn".to_string());
-    let mut backend = RecordingBackend::with_threads(vec![thread_fixture(
-        target_id,
-        Some("switch target"),
-        "switch preview",
-    )]);
-    refresh_session_list(&mut shell, &backend).await;
-
-    shell
-        .handle_session_list_key(key_char('r'), &config, &mut backend)
-        .await
-        .expect("blocked session switch should remain interactive");
-
-    assert_eq!(shell.thread_id, test_thread_id(SNAPSHOT_THREAD_ID));
-    assert_eq!(
-        shell.input_hint.as_deref(),
-        Some("finish or interrupt the active turn before switching sessions")
-    );
-    assert_eq!(
-        backend.calls(),
-        vec![RecordedBackendCall::ThreadList {
-            current_account_only: true,
-            archived: Some(false),
-            search_term: None,
-            cursor: None,
-        }]
-    );
-}
-
-#[tokio::test]
-async fn session_switch_waits_for_pending_agent_input() {
-    let config = test_config().await;
-    let target_id = test_thread_id("01900000-0000-7000-8000-000000000404");
-    let mut shell = ShellState::snapshot_fixture();
-    shell.session_list.focused = true;
-    shell.pending_user_input = PendingUserInput::from_request(&tool_user_input_request());
-    let mut backend = RecordingBackend::with_threads(vec![thread_fixture(
-        target_id,
-        Some("switch target"),
-        "switch preview",
-    )]);
-    refresh_session_list(&mut shell, &backend).await;
-
-    shell
-        .handle_session_list_key(key_char('r'), &config, &mut backend)
-        .await
-        .expect("blocked session switch should remain interactive");
-
-    assert_eq!(shell.thread_id, test_thread_id(SNAPSHOT_THREAD_ID));
-    assert_eq!(
-        shell.input_hint.as_deref(),
-        Some("resolve the pending request before switching sessions")
-    );
-    assert_eq!(
-        backend.calls(),
-        vec![RecordedBackendCall::ThreadList {
-            current_account_only: true,
-            archived: Some(false),
-            search_term: None,
-            cursor: None,
-        }]
-    );
-}
-
-#[tokio::test]
-async fn session_switch_preserves_nonempty_composer_draft() {
-    let config = test_config().await;
-    let target_id = test_thread_id("01900000-0000-7000-8000-000000000407");
-    let mut shell = ShellState::snapshot_fixture();
-    let draft = shell.composer.text().to_string();
-    shell.session_list.focused = true;
-    let mut backend = RecordingBackend::with_threads(vec![thread_fixture(
-        target_id,
-        Some("switch target"),
-        "switch preview",
-    )]);
-    refresh_session_list(&mut shell, &backend).await;
-
-    shell
-        .handle_session_list_key(key_char('r'), &config, &mut backend)
-        .await
-        .expect("draft-blocked session switch should remain interactive");
-
-    assert_eq!(shell.thread_id, test_thread_id(SNAPSHOT_THREAD_ID));
-    assert_eq!(shell.composer.text(), draft);
-    assert_eq!(
-        shell.input_hint.as_deref(),
-        Some("send or clear the message draft before switching sessions")
-    );
-    assert_eq!(
-        backend.calls(),
-        vec![RecordedBackendCall::ThreadList {
-            current_account_only: true,
-            archived: Some(false),
-            search_term: None,
-            cursor: None,
-        }]
-    );
-}
-
-#[tokio::test]
-async fn session_switch_preserves_an_empty_unsaved_queued_edit() {
-    let config = test_config().await;
-    let target_id = test_thread_id("01900000-0000-7000-8000-000000000408");
-    let mut shell = ShellState::snapshot_fixture();
-    let source_id = shell.thread_id;
-    let mut backend = RecordingBackend::with_threads(vec![thread_fixture(
-        target_id,
-        Some("switch target"),
-        "switch preview",
-    )]);
-    backend.extend_queued_submissions(
-        source_id,
-        [queued_submission("queue-1", "client-1", "keep me")],
-    );
-    shell.request_queue_hydration(&backend);
-    complete_backend_actions(&mut shell, &backend).await;
-    backend.clear_calls();
-    shell.composer.clear();
-    assert!(shell.composer.edit_previous_queued_message());
-    shell.composer.clear();
-    shell.session_list.focused = true;
-    refresh_session_list(&mut shell, &backend).await;
-
-    shell
-        .handle_session_list_key(key_char('r'), &config, &mut backend)
-        .await
-        .expect("queued-edit-blocked session switch should remain interactive");
-
-    assert_eq!(shell.thread_id, source_id);
-    assert_eq!(shell.composer.text(), "");
-    assert_eq!(shell.composer.queued_edit_position(), Some((1, 1)));
-    assert_eq!(queued_message_texts(&shell), vec!["keep me"]);
-    assert_eq!(
-        shell.input_hint.as_deref(),
-        Some("finish the queued message edit before switching sessions")
-    );
-    assert_eq!(
-        backend.calls(),
-        vec![RecordedBackendCall::ThreadList {
-            current_account_only: true,
-            archived: Some(false),
-            search_term: None,
-            cursor: None,
-        }]
-    );
 }
 
 #[test]

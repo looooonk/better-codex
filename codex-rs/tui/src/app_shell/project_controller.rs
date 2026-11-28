@@ -237,7 +237,9 @@ impl ShellState {
         } else {
             self.projects.failed_resumes.insert(thread_id);
         }
-        self.status = "ready".into();
+        if !self.session_working() {
+            self.status = "ready".into();
+        }
         self.project_action_error(err);
     }
 

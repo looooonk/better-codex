@@ -69,6 +69,11 @@ impl Drop for ManagedTitle {
 }
 
 impl StatusSurfaces {
+    pub(super) fn copy_display_preferences(&mut self, source: &Self) {
+        self.preferences.clone_from(&source.preferences);
+        self.status_enabled = source.status_enabled;
+    }
+
     pub(super) fn configure(&mut self, config: &Config) -> Vec<String> {
         self.layers = Some(config.config_layer_stack.clone());
         let (preferences, invalid) = Preferences::parse(

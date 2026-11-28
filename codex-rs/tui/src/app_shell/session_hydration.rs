@@ -26,6 +26,14 @@ pub(super) enum SessionListLoad {
     Append,
 }
 
+#[derive(Default)]
+pub(super) struct CatalogLookup {
+    session_list_revision: u64,
+    session_list_params: Option<ThreadListParams>,
+    advance_on_append_from: Option<ThreadId>,
+    session_list_task: Option<JoinHandle<SessionLookup<SessionListPage>>>,
+}
+
 struct SessionListPage {
     load: SessionListLoad,
     result: LookupResult<ThreadListResponse>,
@@ -33,10 +41,10 @@ struct SessionListPage {
 
 #[derive(Default)]
 pub(super) struct SessionHydrationState {
+    pub(super) catalog: CatalogLookup,
     generation: u64,
     goal_revision: u64,
     workspace_revision: u64,
-    session_list_revision: u64,
     rate_limits_revision: u64,
     rate_limits_loaded: bool,
     rate_limits_refresh_due: bool,
@@ -48,9 +56,6 @@ pub(super) struct SessionHydrationState {
     pub(super) thread_revert_cleanup_thread_ids: Vec<ThreadId>,
     goal_task: LookupTask<Option<ThreadGoal>>,
     workspace_task: LookupTask<WorkspaceGitStatusProbe>,
-    session_list_params: Option<ThreadListParams>,
-    advance_on_append_from: Option<ThreadId>,
-    session_list_task: Option<JoinHandle<SessionLookup<SessionListPage>>>,
     rate_limits_task: LookupTask<GetAccountRateLimitsResponse>,
     thread_usage_task: LookupTask<Option<ThreadUsage>>,
     thread_revert_task: LookupTask<ThreadRehydration>,
@@ -64,6 +69,12 @@ struct SessionLookup<T> {
 }
 
 impl ShellState {
+    pub(super) fn inherit_rate_limits(&mut self, source: &ShellState) {
+        self.rate_limits.clone_from(&source.rate_limits);
+        self.rate_limit_reset_credits = source.rate_limit_reset_credits;
+        self.session_hydration.rate_limits_loaded = source.session_hydration.rate_limits_loaded;
+    }
+
     pub(super) fn invalidate_session_hydration(&mut self) {
         let rate_limits_refresh_due = self.session_hydration.rate_limits_refresh_due
             || self.session_hydration.rate_limits_task.is_some();
@@ -170,7 +181,7 @@ impl ShellState {
     where
         S: AppShellBackend,
     {
-        self.session_hydration.advance_on_append_from = None;
+        self.session_hydration.catalog.advance_on_append_from = None;
         self.refresh_projects(app_server);
         let params = self.session_list.first_page_params();
         self.start_session_list_lookup(app_server, params, SessionListLoad::Replace);
@@ -183,14 +194,15 @@ impl ShellState {
         let Some(params) = self.session_list.next_page_params() else {
             return;
         };
-        self.session_hydration.advance_on_append_from = self.session_list.selected_thread_id();
+        self.session_hydration.catalog.advance_on_append_from =
+            self.session_list.selected_thread_id();
         self.start_session_list_lookup(app_server, params, SessionListLoad::Append);
     }
 
     pub(super) fn fill_session_viewport<S: AppShellBackend>(&mut self, app_server: &S) {
         if self.dashboard_visible
             && self.dashboard_route == DashboardRoute::Sessions
-            && self.session_hydration.session_list_task.is_none()
+            && self.session_hydration.catalog.session_list_task.is_none()
             && self.session_list.needs_viewport_fill()
             && let Some(params) = self.session_list.next_page_params()
         {
@@ -206,12 +218,12 @@ impl ShellState {
     ) where
         S: AppShellBackend,
     {
-        if self.session_hydration.session_list_task.is_some()
-            && self.session_hydration.session_list_params.as_ref() == Some(&params)
+        if self.session_hydration.catalog.session_list_task.is_some()
+            && self.session_hydration.catalog.session_list_params.as_ref() == Some(&params)
         {
             return;
         }
-        if let Some(task) = self.session_hydration.session_list_task.take() {
+        if let Some(task) = self.session_hydration.catalog.session_list_task.take() {
             task.abort();
         }
 
@@ -219,8 +231,8 @@ impl ShellState {
         let thread_id = self.thread_id;
         let revision = self.begin_session_list_refresh();
         let lookup = app_server.thread_list_in_background(params.clone());
-        self.session_hydration.session_list_params = Some(params);
-        self.session_hydration.session_list_task = Some(tokio::spawn(async move {
+        self.session_hydration.catalog.session_list_params = Some(params);
+        self.session_hydration.catalog.session_list_task = Some(tokio::spawn(async move {
             let value = match timeout(SESSION_HYDRATION_LOOKUP_TIMEOUT, lookup).await {
                 Ok(Ok(response)) => Ok(response),
                 Ok(Err(err)) => Err(err.to_string()),
@@ -369,7 +381,7 @@ impl ShellState {
         self.projects.task.is_some()
             || self.session_hydration.goal_task.is_some()
             || self.session_hydration.workspace_task.is_some()
-            || self.session_hydration.session_list_task.is_some()
+            || self.session_hydration.catalog.session_list_task.is_some()
             || self.session_hydration.rate_limits_task.is_some()
             || self.session_hydration.rate_limits_refresh_due
             || self.session_hydration.thread_usage_task.is_some()
@@ -485,12 +497,13 @@ impl ShellState {
 
         if self
             .session_hydration
+            .catalog
             .session_list_task
             .as_ref()
             .is_some_and(JoinHandle::is_finished)
-            && let Some(task) = self.session_hydration.session_list_task.take()
+            && let Some(task) = self.session_hydration.catalog.session_list_task.take()
         {
-            self.session_hydration.session_list_params = None;
+            self.session_hydration.catalog.session_list_params = None;
             let lookup = match task.await {
                 Ok(lookup) => Some(lookup),
                 Err(err) => {
@@ -500,10 +513,7 @@ impl ShellState {
                     None
                 }
             };
-            if let Some(lookup) = lookup
-                && lookup.generation == self.session_hydration.generation
-                && lookup.thread_id == self.thread_id
-            {
+            if let Some(lookup) = lookup {
                 changed |= self.finish_session_list_refresh(
                     lookup.revision,
                     lookup.value.load,
@@ -613,11 +623,11 @@ impl ShellState {
         if let Some(task) = self.session_hydration.workspace_task.take() {
             task.abort();
         }
-        if let Some(task) = self.session_hydration.session_list_task.take() {
+        if let Some(task) = self.session_hydration.catalog.session_list_task.take() {
             task.abort();
         }
-        self.session_hydration.session_list_params = None;
-        self.session_hydration.advance_on_append_from = None;
+        self.session_hydration.catalog.session_list_params = None;
+        self.session_hydration.catalog.advance_on_append_from = None;
         if let Some(task) = self.session_hydration.rate_limits_task.take() {
             task.abort();
         }
@@ -631,13 +641,16 @@ impl ShellState {
     }
 
     pub(super) fn invalidate_session_list_refresh(&mut self) {
-        if let Some(task) = self.session_hydration.session_list_task.take() {
+        if let Some(task) = self.session_hydration.catalog.session_list_task.take() {
             task.abort();
         }
-        self.session_hydration.session_list_params = None;
-        self.session_hydration.advance_on_append_from = None;
-        self.session_hydration.session_list_revision =
-            self.session_hydration.session_list_revision.wrapping_add(1);
+        self.session_hydration.catalog.session_list_params = None;
+        self.session_hydration.catalog.advance_on_append_from = None;
+        self.session_hydration.catalog.session_list_revision = self
+            .session_hydration
+            .catalog
+            .session_list_revision
+            .wrapping_add(1);
     }
 
     pub(super) fn record_active_goal(&mut self, goal: Option<ThreadGoal>) {
@@ -683,9 +696,12 @@ impl ShellState {
     }
 
     pub(super) fn begin_session_list_refresh(&mut self) -> u64 {
-        self.session_hydration.session_list_revision =
-            self.session_hydration.session_list_revision.wrapping_add(1);
-        self.session_hydration.session_list_revision
+        self.session_hydration.catalog.session_list_revision = self
+            .session_hydration
+            .catalog
+            .session_list_revision
+            .wrapping_add(1);
+        self.session_hydration.catalog.session_list_revision
     }
 
     pub(super) fn finish_session_list_refresh(
@@ -694,10 +710,10 @@ impl ShellState {
         load: SessionListLoad,
         result: std::result::Result<ThreadListResponse, String>,
     ) -> bool {
-        if revision != self.session_hydration.session_list_revision {
+        if revision != self.session_hydration.catalog.session_list_revision {
             return false;
         }
-        let advance_from = self.session_hydration.advance_on_append_from.take();
+        let advance_from = self.session_hydration.catalog.advance_on_append_from.take();
         match result {
             Ok(response) => match load {
                 SessionListLoad::Replace => self

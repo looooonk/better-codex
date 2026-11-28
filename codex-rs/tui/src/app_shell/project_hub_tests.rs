@@ -169,7 +169,12 @@ async fn selecting_new_project_chat_uses_both_roots_and_selecting_old_chat_resum
         )
         .await;
     for _ in 0..100 {
-        shell.poll_backend_actions(&backend).await;
+        shell
+            .poll_backend_actions(
+                &backend,
+                crate::app_shell::session_events::Visibility::Foreground,
+            )
+            .await;
         if shell.thread_id == thread {
             break;
         }

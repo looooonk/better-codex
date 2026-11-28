@@ -116,7 +116,12 @@ async fn new_session_applies_pending_provider_and_refreshes_its_catalog() {
     tokio::time::timeout(Duration::from_secs(1), async {
         while shell.has_pending_backend_action(ActionGroup::SessionSwitch) {
             tokio::task::yield_now().await;
-            shell.poll_backend_actions(&backend).await;
+            shell
+                .poll_backend_actions(
+                    &backend,
+                    crate::app_shell::session_events::Visibility::Foreground,
+                )
+                .await;
         }
     })
     .await
